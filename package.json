@@ -4,9 +4,14 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
+    "start": "node server.js",
     "dev": "vite",
-    "build": "vite build",
+    "build": "node --check server.js",
+    "build:vite": "vite build",
     "test": "vitest run"
+  },
+  "engines": {
+    "node": ">=18.0.0"
   },
   "dependencies": {
     "@inertiajs/vue3": "^1.2.0",

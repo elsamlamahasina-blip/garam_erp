@@ -12,6 +12,7 @@ import os from 'os';
 
 const PORT = process.env.PORT || 8080;
 const DATA_FILE = path.join(process.cwd(), 'database', 'umkm_store.json');
+const TMP_DATA_FILE = path.join(os.tmpdir(), 'sigara_umkm_store.json');
 
 function getLocalIp() {
   const nets = os.networkInterfaces();
@@ -286,6 +287,9 @@ const defaultUmkms = [
 
 function getUmkmStore() {
   try {
+    if (process.env.VERCEL && fs.existsSync(TMP_DATA_FILE)) {
+      return JSON.parse(fs.readFileSync(TMP_DATA_FILE, 'utf-8'));
+    }
     if (fs.existsSync(DATA_FILE)) {
       return JSON.parse(fs.readFileSync(DATA_FILE, 'utf-8'));
     }
@@ -297,10 +301,19 @@ function getUmkmStore() {
 }
 
 function saveUmkmStore(data) {
+  const serialized = JSON.stringify(data, null, 2);
+  if (!process.env.VERCEL) {
+    try {
+      const dir = path.dirname(DATA_FILE);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(DATA_FILE, serialized, 'utf-8');
+      return;
+    } catch (e) {
+      // Fallback ke direktori sementara jika filesystem bersifat read-only
+    }
+  }
   try {
-    const dir = path.dirname(DATA_FILE);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2), 'utf-8');
+    fs.writeFileSync(TMP_DATA_FILE, serialized, 'utf-8');
   } catch (e) {
     console.error('Error saving umkm store', e);
   }
@@ -421,9 +434,6 @@ function parseCookies(req) {
   return list;
 }
 
-// Global active session state fallback (memory + cookie)
-let globalUser = null;
-
 function getCurrentUser(req) {
   const cookies = parseCookies(req);
   if (cookies.sigara_user) {
@@ -431,7 +441,43 @@ function getCurrentUser(req) {
       return JSON.parse(cookies.sigara_user);
     } catch (e) {}
   }
-  return globalUser;
+  return null;
+}
+
+function getPublicBaseUrl(req) {
+  const hostHeader = req?.headers?.['x-forwarded-host'] || req?.headers?.host || '';
+  const protoHeader = req?.headers?.['x-forwarded-proto'] || 'http';
+  const proto = String(protoHeader).split(',')[0].trim() || 'http';
+  const host = String(hostHeader).split(',')[0].trim();
+  if (host && !host.startsWith('localhost') && !host.startsWith('127.0.0.1')) {
+    return `${proto}://${host}`;
+  }
+  return `http://${HOST_IP}:${PORT}`;
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    if (req.body !== undefined) {
+      if (typeof req.body === 'string') {
+        try {
+          return resolve(JSON.parse(req.body));
+        } catch (err) {
+          return reject(err);
+        }
+      }
+      return resolve(req.body);
+    }
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(body));
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on('error', reject);
+  });
 }
 
 // Navigation HTML for Desktop & Mobile
@@ -705,52 +751,46 @@ function getAddUmkmModalHtml() {
 }
 
 // Request Handler
-const server = http.createServer((req, res) => {
+async function handleRequest(req, res) {
   const parsedUrl = url.parse(req.url, true);
   const pathname = parsedUrl.pathname;
   const method = req.method;
   const currentUser = getCurrentUser(req);
+  const publicBaseUrl = getPublicBaseUrl(req);
 
   // API 1: Login via Gmail / Credentials
   if (pathname === '/api/v1/login' && method === 'POST') {
-    let body = '';
-    req.on('data', chunk => { body += chunk; });
-    req.on('end', () => {
-      try {
-        const payload = JSON.parse(body);
-        const email = payload.email || 'user@gmail.com';
-        let name = payload.name;
-        if (!name) {
-          // Extract name from gmail (e.g. elsa.madura@gmail.com -> Elsa Madura)
-          const username = email.split('@')[0].replace(/[._-]/g, ' ');
-          name = username.replace(/\\b\\w/g, l => l.toUpperCase());
-        }
-
-        let role = 'Pelaku UMKM Olahan Laut';
-        if (email.includes('admin')) role = 'Administrator Sistem';
-        else if (email.includes('garam')) role = 'Petambak Garam';
-        else if (email.includes('dinas')) role = 'Dinas Perikanan Pamekasan';
-
-        const userObj = { email, name, role, photo: '👤' };
-        globalUser = userObj;
-
-        // Set Cookie for persistent mobile and desktop session
-        res.writeHead(200, {
-          'Content-Type': 'application/json',
-          'Set-Cookie': `sigara_user=${encodeURIComponent(JSON.stringify(userObj))}; Path=/; Max-Age=2592000; SameSite=Lax`
-        });
-        return res.end(JSON.stringify({ success: true, user: userObj }));
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ success: false, error: 'Format data tidak sah.' }));
+    try {
+      const payload = await readJsonBody(req);
+      const email = payload.email || 'user@gmail.com';
+      let name = payload.name;
+      if (!name) {
+        // Extract name from gmail (e.g. elsa.madura@gmail.com -> Elsa Madura)
+        const username = email.split('@')[0].replace(/[._-]/g, ' ');
+        name = username.replace(/\\b\\w/g, l => l.toUpperCase());
       }
-    });
-    return;
+
+      let role = 'Pelaku UMKM Olahan Laut';
+      if (email.includes('admin')) role = 'Administrator Sistem';
+      else if (email.includes('garam')) role = 'Petambak Garam';
+      else if (email.includes('dinas')) role = 'Dinas Perikanan Pamekasan';
+
+      const userObj = { email, name, role, photo: '👤' };
+
+      // Set Cookie for persistent mobile and desktop session
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Set-Cookie': `sigara_user=${encodeURIComponent(JSON.stringify(userObj))}; Path=/; Max-Age=2592000; SameSite=Lax`
+      });
+      return res.end(JSON.stringify({ success: true, user: userObj }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ success: false, error: 'Format data tidak sah.' }));
+    }
   }
 
   // API 2: Logout
   if (pathname === '/api/v1/logout' && method === 'POST') {
-    globalUser = null;
     res.writeHead(200, {
       'Content-Type': 'application/json',
       'Set-Cookie': `sigara_user=; Path=/; Max-Age=0`
@@ -766,106 +806,101 @@ const server = http.createServer((req, res) => {
     }
 
     if (method === 'POST') {
-      let body = '';
-      req.on('data', chunk => { body += chunk; });
-      req.on('end', () => {
-        try {
-          const item = JSON.parse(body);
-          const errors = [];
+      try {
+        const item = await readJsonBody(req);
+        const errors = [];
 
-          // 1. Equivalence Partitioning: Nama Usaha & Pemilik Wajib
-          if (!item.name || typeof item.name !== 'string' || item.name.trim().length < 3) {
-            errors.push('Nama usaha wajib diisi (minimal 3 karakter).');
-          }
-          if (!item.owner_name || typeof item.owner_name !== 'string' || item.owner_name.trim().length < 3) {
-            errors.push('Nama pemilik wajib diisi (minimal 3 karakter).');
-          }
-
-          // 2. Equivalence Partitioning: Kategori Usaha Terdaftar
-          const validCategories = [
-            'petambak_garam', 'pengolahan_garam', 'garam_konsumsi',
-            'rengginang_ikan', 'kerupuk_ikan', 'olahan_ikan', 'olahan_udang', 'terasi_dan_hasil_laut'
-          ];
-          if (!item.category || !validCategories.includes(item.category)) {
-            errors.push('Kategori usaha tidak valid atau tidak terdaftar dalam sistem.');
-          }
-
-          // 3. Equivalence Partitioning & BVA: Format Nomor Telepon
-          if (!item.phone || typeof item.phone !== 'string') {
-            errors.push('Nomor telepon/kontak wajib diisi.');
-          } else {
-            const cleanPhone = item.phone.replace(/[-\s]/g, '');
-            if (/[a-zA-Z]/.test(item.phone)) {
-              errors.push('Nomor telepon tidak boleh mengandung karakter huruf.');
-            } else if (!/^\d{10,15}$/.test(cleanPhone)) {
-              errors.push('Nomor telepon harus berformat angka antara 10 sampai 15 digit.');
-            }
-          }
-
-          // 4. Boundary Value Analysis: Batas Geografis Kabupaten Pamekasan
-          // Bounding Box Pamekasan: Latitude [-7.3500, -6.9500], Longitude [113.3000, 113.6500]
-          const lat = Number(item.latitude);
-          const lng = Number(item.longitude);
-          if (isNaN(lat) || lat < -7.3500 || lat > -6.9500) {
-            errors.push(`Latitude (${item.latitude}) berada di luar batas wilayah Kabupaten Pamekasan [-7.3500 s/d -6.9500].`);
-          }
-          if (isNaN(lng) || lng < 113.3000 || lng > 113.6500) {
-            errors.push(`Longitude (${item.longitude}) berada di luar batas wilayah Kabupaten Pamekasan [113.3000 s/d 113.6500].`);
-          }
-
-          // Jika terdapat pelanggaran batas (BVA) atau partisi tidak sah (EP), tolak dengan HTTP 422
-          if (errors.length > 0) {
-            res.writeHead(422, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ success: false, error: 'Validasi gagal', errors }));
-          }
-
-          const newId = umkms.length > 0 ? Math.max(...umkms.map(u => u.id)) + 1 : 1;
-          const isSalt = item.category ? item.category.includes('garam') : false;
-
-          let catLabel = 'Produk Olahan Ikan';
-          if (item.category === 'rengginang_ikan') catLabel = 'Rengginang Ikan & Lorjuk';
-          else if (item.category === 'kerupuk_ikan') catLabel = 'Kerupuk Ikan Pesisir';
-          else if (item.category === 'olahan_udang') catLabel = 'Olahan Udang & Lorjuk';
-          else if (item.category === 'terasi_dan_hasil_laut') catLabel = 'Terasi & Hasil Laut';
-          else if (item.category === 'petambak_garam') catLabel = 'Petambak Garam Rakyat';
-          else if (item.category === 'pengolahan_garam') catLabel = 'Pengolahan Garam';
-          else if (item.category === 'garam_konsumsi') catLabel = 'Garam Konsumsi Beryodium';
-
-          const created = {
-            id: newId,
-            code: isSalt ? `UMK-GRM-${String(newId).padStart(3, '0')}` : `UMK-OLH-${String(newId).padStart(3, '0')}`,
-            name: item.name,
-            owner_name: item.owner_name,
-            sector: isSalt ? 'garam' : 'olahan_laut',
-            category: item.category,
-            category_label: catLabel,
-            products: item.products,
-            scale: item.scale || 'Kecil',
-            address: item.address,
-            district_name: item.district_name,
-            village_name: item.village_name,
-            phone: item.phone,
-            latitude: Number(item.latitude),
-            longitude: Number(item.longitude),
-            established_year: new Date().getFullYear(),
-            production_capacity: item.capacity || '500 Kg/bulan',
-            employee_count: 5,
-            status: 'aktif',
-            is_demo: false,
-            notes: 'Didaftarkan melalui portal SIGARA-PAMEKASAN'
-          };
-
-          umkms.unshift(created);
-          saveUmkmStore(umkms);
-
-          res.writeHead(201, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ success: true, data: created }));
-        } catch (e) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ success: false, error: 'Gagal memproses data usaha.' }));
+        // 1. Equivalence Partitioning: Nama Usaha & Pemilik Wajib
+        if (!item.name || typeof item.name !== 'string' || item.name.trim().length < 3) {
+          errors.push('Nama usaha wajib diisi (minimal 3 karakter).');
         }
-      });
-      return;
+        if (!item.owner_name || typeof item.owner_name !== 'string' || item.owner_name.trim().length < 3) {
+          errors.push('Nama pemilik wajib diisi (minimal 3 karakter).');
+        }
+
+        // 2. Equivalence Partitioning: Kategori Usaha Terdaftar
+        const validCategories = [
+          'petambak_garam', 'pengolahan_garam', 'garam_konsumsi',
+          'rengginang_ikan', 'kerupuk_ikan', 'olahan_ikan', 'olahan_udang', 'terasi_dan_hasil_laut'
+        ];
+        if (!item.category || !validCategories.includes(item.category)) {
+          errors.push('Kategori usaha tidak valid atau tidak terdaftar dalam sistem.');
+        }
+
+        // 3. Equivalence Partitioning & BVA: Format Nomor Telepon
+        if (!item.phone || typeof item.phone !== 'string') {
+          errors.push('Nomor telepon/kontak wajib diisi.');
+        } else {
+          const cleanPhone = item.phone.replace(/[-\s]/g, '');
+          if (/[a-zA-Z]/.test(item.phone)) {
+            errors.push('Nomor telepon tidak boleh mengandung karakter huruf.');
+          } else if (!/^\d{10,15}$/.test(cleanPhone)) {
+            errors.push('Nomor telepon harus berformat angka antara 10 sampai 15 digit.');
+          }
+        }
+
+        // 4. Boundary Value Analysis: Batas Geografis Kabupaten Pamekasan
+        // Bounding Box Pamekasan: Latitude [-7.3500, -6.9500], Longitude [113.3000, 113.6500]
+        const lat = Number(item.latitude);
+        const lng = Number(item.longitude);
+        if (isNaN(lat) || lat < -7.3500 || lat > -6.9500) {
+          errors.push(`Latitude (${item.latitude}) berada di luar batas wilayah Kabupaten Pamekasan [-7.3500 s/d -6.9500].`);
+        }
+        if (isNaN(lng) || lng < 113.3000 || lng > 113.6500) {
+          errors.push(`Longitude (${item.longitude}) berada di luar batas wilayah Kabupaten Pamekasan [113.3000 s/d 113.6500].`);
+        }
+
+        // Jika terdapat pelanggaran batas (BVA) atau partisi tidak sah (EP), tolak dengan HTTP 422
+        if (errors.length > 0) {
+          res.writeHead(422, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ success: false, error: 'Validasi gagal', errors }));
+        }
+
+        const newId = umkms.length > 0 ? Math.max(...umkms.map(u => u.id)) + 1 : 1;
+        const isSalt = item.category && item.category.includes('garam');
+
+        let catLabel = 'Produk Olahan Ikan';
+        if (item.category === 'rengginang_ikan') catLabel = 'Rengginang Ikan & Lorjuk';
+        else if (item.category === 'kerupuk_ikan') catLabel = 'Kerupuk Ikan Pesisir';
+        else if (item.category === 'olahan_udang') catLabel = 'Olahan Udang & Lorjuk';
+        else if (item.category === 'terasi_dan_hasil_laut') catLabel = 'Terasi & Hasil Laut';
+        else if (item.category === 'petambak_garam') catLabel = 'Petambak Garam Rakyat';
+        else if (item.category === 'pengolahan_garam') catLabel = 'Pengolahan Garam';
+        else if (item.category === 'garam_konsumsi') catLabel = 'Garam Konsumsi Beryodium';
+
+        const created = {
+          id: newId,
+          code: isSalt ? `UMK-GRM-${String(newId).padStart(3, '0')}` : `UMK-OLH-${String(newId).padStart(3, '0')}`,
+          name: item.name ?? '',
+          owner_name: item.owner_name ?? '',
+          sector: isSalt ? 'garam' : 'olahan_laut',
+          category: item.category ?? '',
+          category_label: catLabel,
+          products: item.products ?? [],
+          scale: item.scale ?? 'Kecil',
+          address: item.address ?? '',
+          district_name: item.district_name ?? '',
+          village_name: item.village_name ?? '',
+          phone: item.phone ?? '',
+          latitude: Number(item.latitude) || 0,
+          longitude: Number(item.longitude) || 0,
+          established_year: new Date().getFullYear(),
+          production_capacity: item.capacity ?? '500 Kg/bulan',
+          employee_count: 5,
+          status: 'aktif',
+          is_demo: false,
+          notes: 'Didaftarkan melalui portal SIGARA-PAMEKASAN'
+        };
+
+        umkms.unshift(created);
+        saveUmkmStore(umkms);
+
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ success: true, data: created }));
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ success: false, error: 'Gagal memproses data usaha.' }));
+      }
     }
   }
 
@@ -873,7 +908,7 @@ const server = http.createServer((req, res) => {
   // HALAMAN LOGIN AWAL — Tampilan Pertama Sebelum Masuk Beranda
   // =========================================================================
   if (pathname === '/login' || (pathname === '/' && !currentUser)) {
-    const mobileQrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=http://${HOST_IP}:${PORT}`;
+    const mobileQrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(publicBaseUrl)}`;
 
     const html = `
       <!DOCTYPE html>
@@ -898,7 +933,7 @@ const server = http.createServer((req, res) => {
           <div class="flex items-center gap-2">
             <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
             <span class="font-bold">Akses Handphone Aktif:</span>
-            <code class="bg-sky-900 px-2 py-0.5 rounded text-sky-200 font-mono text-[11px]">http://${HOST_IP}:${PORT}</code>
+            <code class="bg-sky-900 px-2 py-0.5 rounded text-sky-200 font-mono text-[11px]">${publicBaseUrl}</code>
           </div>
           <div class="text-[11px] text-sky-300">
             Hubungkan HP ke Wi-Fi yang sama untuk membuka di browser ponsel
@@ -1018,7 +1053,7 @@ const server = http.createServer((req, res) => {
               <div>
                 <p class="font-bold text-slate-800 text-[11px]">📱 Scan untuk Buka di HP:</p>
                 <p class="text-[10px] text-slate-500">Arahkan kamera HP ke kode QR ini</p>
-                <code class="text-[10px] font-mono text-sky-700">http://${HOST_IP}:${PORT}</code>
+                <code class="text-[10px] font-mono text-sky-700">${publicBaseUrl}</code>
               </div>
               <img src="${mobileQrUrl}" alt="QR Akses HP" class="w-16 h-16 rounded-lg border border-slate-200 shadow-xs flex-shrink-0" />
             </div>
@@ -1100,7 +1135,7 @@ const server = http.createServer((req, res) => {
           </div>
           <div class="hidden sm:flex items-center gap-2 text-[11px] text-sky-800">
             <span>📱 Akses HP:</span>
-            <code class="bg-white px-1.5 py-0.5 rounded border border-slate-200 font-mono">http://${HOST_IP}:${PORT}</code>
+            <code class="bg-white px-1.5 py-0.5 rounded border border-slate-200 font-mono">${publicBaseUrl}</code>
           </div>
         </div>
 
@@ -1963,12 +1998,19 @@ const server = http.createServer((req, res) => {
     res.writeHead(302, { Location: '/login' });
   }
   res.end();
-});
+}
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`================================================================`);
-  console.log(`   SIGARA-PAMEKASAN: UMKM OLAHAN LAUT & GARAM`);
-  console.log(`   Akses Komputer/Laptop : http://localhost:${PORT}`);
-  console.log(`   Akses Smartphone (HP) : http://${HOST_IP}:${PORT}`);
-  console.log(`================================================================`);
-});
+const server = http.createServer(handleRequest);
+
+if (!process.env.VERCEL) {
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`================================================================`);
+    console.log(`   SIGARA-PAMEKASAN: UMKM OLAHAN LAUT & GARAM`);
+    console.log(`   Akses Komputer/Laptop : http://localhost:${PORT}`);
+    console.log(`   Akses Smartphone (HP) : http://${HOST_IP}:${PORT}`);
+    console.log(`================================================================`);
+  });
+}
+
+export default handleRequest;
+export { server };
